@@ -15,12 +15,9 @@ This module:
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import re
 import time
-from pathlib import Path
-from urllib.parse import urlparse
 
 from patchright.async_api import Page
 
@@ -30,6 +27,91 @@ from src.chatgpt.models import ImageInfo
 from src.log import setup_logging
 
 log = setup_logging("image_handler")
+
+
+async def _detect_visual_turn_metadata(page: Page) -> dict[str, object] | None:
+    """
+    Detect a recent turn that likely contains generated-image UI even when
+    raw image URLs are not directly extractable.
+    """
+    return await page.evaluate("""
+        () => {
+            const turns = [...document.querySelectorAll('article, .agent-turn')];
+            if (turns.length === 0) return null;
+
+            const recent = turns.slice(-3);
+            const agentTurns = [...document.querySelectorAll('.agent-turn')];
+            const articles = [...document.querySelectorAll('article')];
+
+            for (let idx = recent.length - 1; idx >= 0; idx--) {
+                const turn = recent[idx];
+                const text = (turn.innerText || '').trim();
+                const hasChoiceText =
+                    /Which image do you like more\\?/i.test(text) ||
+                    /Image 1 is better/i.test(text) ||
+                    /Image 2 is better/i.test(text);
+                const hasLargeVisual =
+                    [...turn.querySelectorAll('img, canvas, svg, [style*="background-image"]')]
+                        .some((node) => {
+                            const rect = node.getBoundingClientRect();
+                            return rect.width >= 180 && rect.height >= 180;
+                        });
+                if (!hasChoiceText && !hasLargeVisual) {
+                    continue;
+                }
+
+                const parts = text
+                    .split(/\\n+/)
+                    .map((part) => part.trim())
+                    .filter(Boolean)
+                    .filter((part) => !/^skip$/i.test(part))
+                    .filter((part) => !/^image [12] is better$/i.test(part));
+                const title = parts.find((part) => !/^Which image do you like more\\??$/i.test(part)) || "";
+                const meta = { title, text };
+                if (turn.classList?.contains('agent-turn')) {
+                    return {
+                        ...meta,
+                        turnType: 'agent-turn',
+                        turnIndex: agentTurns.indexOf(turn),
+                    };
+                }
+
+                return {
+                    ...meta,
+                    turnType: 'article',
+                    turnIndex: articles.indexOf(turn),
+                };
+            }
+            return null;
+        }
+    """)
+
+
+async def capture_visual_turn_screenshot(
+    page: Page,
+    *,
+    turn_type: str,
+    turn_index: int,
+    filename_hint: str = "",
+) -> str:
+    """
+    Capture the conversation turn as a screenshot when ChatGPT exposes generated
+    images in a comparison layout instead of stable downloadable image URLs.
+    """
+    Config.ensure_dirs()
+
+    safe_name = re.sub(r"[^\w\s-]", "", filename_hint or "generated_visual_turn")[:60].strip()
+    safe_name = re.sub(r"\s+", "_", safe_name) or "generated_visual_turn"
+    ts = int(time.time())
+    local_path = Config.IMAGES_DIR / f"{safe_name}_{ts}.png"
+
+    if turn_type == "agent-turn":
+        locator = page.locator(".agent-turn").nth(turn_index)
+    else:
+        locator = page.locator("article").nth(turn_index)
+    await locator.screenshot(path=str(local_path))
+    log.info(f"Captured visual turn screenshot: {local_path}")
+    return str(local_path)
 
 
 async def detect_images_in_response(page: Page) -> list[dict]:
@@ -46,88 +128,138 @@ async def detect_images_in_response(page: Page) -> list[dict]:
     """
     result = await page.evaluate("""
         () => {
-            const articles = document.querySelectorAll('article');
-            if (articles.length === 0) return [];
+            const turns = [...document.querySelectorAll('article, .agent-turn')];
+            if (turns.length === 0) return [];
 
-            const lastTurn = articles[articles.length - 1];
+            const candidateTurns = turns.slice(-3).reverse();
 
-            // Find generated images — primary: alt="Generated image"
-            let images = lastTurn.querySelectorAll('img[alt="Generated image"]');
+            const parseBackgroundImage = (value) => {
+                const match = /url\\((['"]?)(.*?)\\1\\)/.exec(value || '');
+                return match ? (match[2] || '').trim() : '';
+            };
 
-            // Fallback: images inside imagegen containers
-            if (images.length === 0) {
-                const containers = lastTurn.querySelectorAll('div[id^="image-"]');
-                if (containers.length > 0) {
-                    const imgSet = new Set();
-                    for (const c of containers) {
-                        const imgs = c.querySelectorAll('img');
-                        for (const img of imgs) imgSet.add(img);
-                    }
-                    images = [...imgSet];
-                }
-            }
+            const looksLikeGeneratedImage = (url, width, height, alt, cls) => {
+                const lowerUrl = (url || '').toLowerCase();
+                const lowerAlt = (alt || '').toLowerCase();
+                const lowerCls = (cls || '').toLowerCase();
+                if (!lowerUrl) return false;
+                if (lowerAlt.includes('avatar') || lowerCls.includes('avatar')) return false;
+                if (width < 160 || height < 160) return false;
+                return (
+                    lowerUrl.startsWith('blob:') ||
+                    lowerUrl.startsWith('data:image/') ||
+                    lowerUrl.includes('backend-api/estuary') ||
+                    lowerUrl.includes('oaiusercontent.com') ||
+                    lowerUrl.includes('openai.com') ||
+                    lowerUrl.includes('chatgpt.com') ||
+                    lowerAlt.includes('generated image') ||
+                    lowerAlt.includes('image')
+                );
+            };
 
-            // Fallback: any large image from chatgpt backend
-            if (images.length === 0) {
-                const allImgs = lastTurn.querySelectorAll('img');
-                const large = [];
-                for (const img of allImgs) {
-                    const w = img.naturalWidth || img.width || 0;
-                    const src = img.src || '';
-                    if (w > 200 && (
-                        src.includes('backend-api/estuary') ||
-                        src.includes('chatgpt.com')
-                    )) {
-                        large.push(img);
-                    }
-                }
-                images = large;
-            }
-
-            if (!images || images.length === 0) return [];
-
-            // Deduplicate by src URL
-            const seen = new Set();
-            const results = [];
-
-            for (const img of images) {
-                const src = img.src || '';
-                if (!src || seen.has(src)) continue;
-                seen.add(src);
-
-                const alt = img.alt || '';
-
-                // Extract the image title from nearby text in the turn
-                // ChatGPT shows "Creating image • Image Title" in a button/span
-                let title = '';
-                const buttons = lastTurn.querySelectorAll('button');
-                for (const btn of buttons) {
+            const extractTitle = (turn) => {
+                const candidates = [];
+                for (const btn of turn.querySelectorAll('button')) {
                     const text = (btn.innerText || '').trim();
-                    // Parse "Creating image • Title" or just "Title"
-                    const bulletIdx = text.indexOf('•');
-                    if (bulletIdx > -1) {
-                        title = text.substring(bulletIdx + 1).trim();
-                        break;
+                    if (text) candidates.push(text);
+                }
+                for (const span of turn.querySelectorAll('span, div, p')) {
+                    const text = (span.innerText || '').trim();
+                    if (text) candidates.push(text);
+                }
+                for (const text of candidates) {
+                    if (text.includes('•')) {
+                        const bulletIdx = text.indexOf('•');
+                        const suffix = text.substring(bulletIdx + 1).trim();
+                        if (suffix) return suffix;
+                    }
+                    if (
+                        text.length > 5 &&
+                        text.length < 200 &&
+                        !/^chatgpt said:?$/i.test(text) &&
+                        !/^which image do you like more\\??$/i.test(text) &&
+                        !/^image [12] is better$/i.test(text) &&
+                        !/^skip$/i.test(text) &&
+                        !/^edit$/i.test(text) &&
+                        !/^copy response$/i.test(text) &&
+                        !/^like this image$/i.test(text) &&
+                        !/^dislike this image$/i.test(text) &&
+                        !/^share this image$/i.test(text) &&
+                        !/^more actions$/i.test(text)
+                    ) {
+                        return text;
                     }
                 }
-                // Fallback: look for text spans in the turn
-                if (!title) {
-                    const spans = lastTurn.querySelectorAll(
-                        'span.text-token-text-tertiary'
+                return '';
+            };
+
+            for (const turn of candidateTurns) {
+                const title = extractTitle(turn);
+                const nodes = [
+                    ...turn.querySelectorAll('img, picture img, [role="button"] img, button img'),
+                ];
+                const results = [];
+                const seen = new Set();
+
+                for (const img of nodes) {
+                    const rect = img.getBoundingClientRect();
+                    const width = Math.max(
+                        rect.width || 0,
+                        img.naturalWidth || 0,
+                        img.width || 0
                     );
-                    for (const span of spans) {
-                        const t = (span.innerText || '').trim();
-                        if (t.length > 5 && t.length < 200) {
-                            title = t;
-                            break;
+                    const height = Math.max(
+                        rect.height || 0,
+                        img.naturalHeight || 0,
+                        img.height || 0
+                    );
+                    const src = (
+                        img.currentSrc ||
+                        img.src ||
+                        img.getAttribute('src') ||
+                        img.getAttribute('data-src') ||
+                        ''
+                    ).trim();
+                    const alt = (img.alt || img.getAttribute('aria-label') || '').trim();
+                    const cls = img.className || '';
+
+                    if (!looksLikeGeneratedImage(src, width, height, alt, cls)) {
+                        continue;
+                    }
+                    if (seen.has(src)) continue;
+                    seen.add(src);
+                    const cleanedAlt = alt.replace(/^Generated image:\s*/i, '').trim();
+                    results.push({
+                        url: src,
+                        alt,
+                        title: title || cleanedAlt,
+                        width,
+                        height
+                    });
+                }
+
+                if (results.length === 0) {
+                    const bgNodes = turn.querySelectorAll('[style*="background-image"]');
+                    for (const node of bgNodes) {
+                        const rect = node.getBoundingClientRect();
+                        const width = rect.width || 0;
+                        const height = rect.height || 0;
+                        const src = parseBackgroundImage(node.style.backgroundImage || '');
+                        if (!looksLikeGeneratedImage(src, width, height, '', node.className || '')) {
+                            continue;
                         }
+                        if (seen.has(src)) continue;
+                        seen.add(src);
+                        results.push({ url: src, alt: '', title, width, height });
                     }
                 }
 
-                results.push({ url: src, alt, title });
+                if (results.length > 0) {
+                    return results.map(({ url, alt, title }) => ({ url, alt, title }));
+                }
             }
 
-            return results;
+            return [];
         }
     """)
 
@@ -238,10 +370,6 @@ async def extract_images_from_response(page: Page) -> list[ImageInfo]:
     and return ImageInfo objects with both URLs and local paths.
     """
     raw_images = await detect_images_in_response(page)
-
-    if not raw_images:
-        return []
-
     image_infos = []
     for img_data in raw_images:
         url = img_data.get("url", "")
@@ -259,5 +387,39 @@ async def extract_images_from_response(page: Page) -> list[ImageInfo]:
             prompt_title=title,
         ))
 
-    log.info(f"Processed {len(image_infos)} image(s)")
-    return image_infos
+    if image_infos:
+        log.info(f"Processed {len(image_infos)} image(s)")
+        return image_infos
+
+    visual_turn = await _detect_visual_turn_metadata(page)
+    if not isinstance(visual_turn, dict):
+        return []
+
+    turn_type = str(visual_turn.get("turnType") or "").strip()
+    turn_index = int(visual_turn.get("turnIndex") or -1)
+    if turn_type not in {"article", "agent-turn"} or turn_index < 0:
+        return []
+
+    title = str(visual_turn.get("title") or "").strip()
+    text = str(visual_turn.get("text") or "").strip()
+    hint = title or "generated_visual_turn"
+    try:
+        screenshot_path = await capture_visual_turn_screenshot(
+            page,
+            turn_type=turn_type,
+            turn_index=turn_index,
+            filename_hint=hint,
+        )
+    except Exception as exc:
+        log.error(f"Visual turn screenshot failed: {exc}", exc_info=True)
+        return []
+
+    log.info("Processed 1 visual-turn screenshot image")
+    return [
+        ImageInfo(
+            url="",
+            alt="Generated image comparison",
+            local_path=screenshot_path,
+            prompt_title=title or text,
+        )
+    ]

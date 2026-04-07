@@ -7,9 +7,20 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 
+class AttachmentRequest(BaseModel):
+    """Attachment metadata for thread chat endpoints."""
+    url: str = Field(..., min_length=1, description="HTTP URL, data URL, or local path")
+    filename: str = Field("", description="Optional source filename")
+    content_type: str = Field("", description="Optional MIME type")
+
+
 class ChatRequest(BaseModel):
     """Request body for sending a message."""
     message: str = Field(..., min_length=1, description="The message to send to ChatGPT")
+    attachments: list[AttachmentRequest] = Field(
+        default_factory=list,
+        description="Optional attachments to upload before sending the message",
+    )
 
 
 class ImageInfoResponse(BaseModel):

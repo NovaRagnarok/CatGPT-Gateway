@@ -46,8 +46,11 @@ openai_router = APIRouter()
 # Global reference — set by server.py at startup
 _client: ChatGPTClient | None = None
 
-# Serialize all requests — single browser page, not thread-safe
-_lock = asyncio.Lock()
+# Serialize all requests — single browser page, not thread-safe.
+# Resolve the lock lazily per running event loop so it is not bound to an
+# import-time loop that differs from the ASGI request loop.
+_lock: asyncio.Lock | None = None
+_lock_loop: asyncio.AbstractEventLoop | None = None
 
 MODEL_ID = "catgpt-browser"
 
@@ -62,6 +65,15 @@ def _get_client() -> ChatGPTClient:
     if _client is None:
         raise HTTPException(status_code=503, detail="ChatGPT client not initialized")
     return _client
+
+
+def _request_lock() -> asyncio.Lock:
+    global _lock, _lock_loop
+    loop = asyncio.get_running_loop()
+    if _lock is None or _lock_loop is not loop:
+        _lock = asyncio.Lock()
+        _lock_loop = loop
+    return _lock
 
 
 # ── Helpers ─────────────────────────────────────────────────────
@@ -214,7 +226,19 @@ async def _download_file(url_or_data: str | dict, download_dir: str = "/tmp/catg
                     break
             filename = f"file_{hashlib.md5(url.encode()).hexdigest()[:12]}.{ext}"
             filepath = os.path.join(download_dir, filename)
-            urllib.request.urlretrieve(url, filepath)
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/135.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "*/*",
+                },
+            )
+            with urllib.request.urlopen(request) as response, open(filepath, "wb") as output:
+                output.write(response.read())
             log.info(f"Downloaded file: {filepath}")
             return filepath
         except Exception as e:
@@ -418,7 +442,7 @@ async def create_image(
 
     client = _get_client()
 
-    async with _lock:
+    async with _request_lock():
         start_time = time.time()
 
         # Build an image-generation prompt.
@@ -534,7 +558,7 @@ async def create_chat_completion(
 
     client = _get_client()
 
-    async with _lock:
+    async with _request_lock():
         start_time = time.time()
 
         # ── Build the prompt ────────────────────────────────

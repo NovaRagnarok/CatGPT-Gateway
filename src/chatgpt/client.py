@@ -77,32 +77,43 @@ class ChatGPTClient:
 
         # 1.5. Upload files/images if provided
         if all_attachments:
+            log.debug(f"Stage upload_start: {len(all_attachments)} attachment(s)")
             await self._upload_files(all_attachments)
+            log.debug("Stage upload_complete")
 
         # 2. Find the chat input
         input_selector = await self._find_selector(Selectors.CHAT_INPUT, "chat input")
         if not input_selector:
             raise RuntimeError("Could not find chat input element")
+        log.debug(f"Stage input_ready: selector={input_selector}")
 
         # 3. Paste the message (all at once)
+        log.debug("Stage paste_start")
         await human_type(self._page, input_selector, text)
+        log.debug("Stage paste_complete")
 
         # Small pause after pasting (like a human reviewing before send)
         await random_delay(300, 600)
 
         # 4. Send the message
+        log.debug("Stage submit_start")
         sent = await self._click_send()
         if not sent:
             # Fallback: try pressing Enter
             log.info("Send button not found, trying Enter key")
             await self._page.keyboard.press("Enter")
+            log.debug("Stage submit_complete: enter_fallback")
+        else:
+            log.debug("Stage submit_complete: click")
 
         # 5. Wait for response with message count awareness
         log.info("Waiting for ChatGPT response...")
         expected_count = pre_count + 1
+        log.debug(f"Stage response_wait_start: expected_count={expected_count}")
         completed = await wait_for_response_complete(
             self._page, expected_msg_count=expected_count
         )
+        log.debug(f"Stage response_wait_end: completed={completed}")
 
         if not completed:
             log.warning("Response may not be complete (timeout)")
@@ -121,6 +132,8 @@ class ChatGPTClient:
             # Image responses don't have a copy button — extract text
             # from the turn's DOM instead (will get the image title/desc)
             response_text = await self._extract_image_turn_text()
+            if not response_text and images:
+                response_text = images[0].prompt_title or images[0].alt
             log.info(f"Response contains {len(images)} generated image(s)")
             for img in images:
                 log.info(f"  Image: {img.alt or img.prompt_title} → {img.local_path}")
@@ -152,6 +165,7 @@ class ChatGPTClient:
         log.info("Starting new chat...")
         # Direct navigation is the most reliable way — avoids duplicate button issues
         await self._page.goto(Config.CHATGPT_URL, wait_until="domcontentloaded")
+        log.debug(f"Stage new_chat_goto_complete: url={self._page.url}")
         await asyncio.sleep(3)
 
         # Wait for the chat input to be visible (signals page is ready)
@@ -164,7 +178,7 @@ class ChatGPTClient:
                 continue
 
         await random_delay(500, 1000)
-        log.info("New chat started (navigated to home)")
+        log.info(f"New chat started (navigated to home: {self._page.url})")
 
     async def navigate_to_thread(self, thread_id: str) -> None:
         """Navigate to an existing conversation thread."""
@@ -219,17 +233,32 @@ class ChatGPTClient:
         """
         text = await self._page.evaluate("""
             () => {
-                const articles = document.querySelectorAll('article');
-                if (articles.length === 0) return '';
-                const last = articles[articles.length - 1];
+                const turns = document.querySelectorAll('.agent-turn, article');
+                if (turns.length === 0) return '';
+                const last = turns[turns.length - 1];
+
+                const generatedImage = last.querySelector('img[alt^="Generated image:"]');
+                if (generatedImage?.alt) {
+                    return generatedImage.alt.replace(/^Generated image:\\s*/i, '').trim();
+                }
 
                 // Try to get descriptive text (not "ChatGPT said:" heading)
-                const spans = last.querySelectorAll('span');
+                const spans = last.querySelectorAll('span, div, p');
                 const parts = [];
+                const seen = new Set();
                 for (const span of spans) {
                     const t = (span.innerText || '').trim();
                     if (t && t.length > 3 && t.length < 300 &&
-                        !t.includes('ChatGPT') && !t.includes('said')) {
+                        !t.includes('ChatGPT') &&
+                        !t.includes('said') &&
+                        !/^edit$/i.test(t) &&
+                        !/^copy response$/i.test(t) &&
+                        !/^like this image$/i.test(t) &&
+                        !/^dislike this image$/i.test(t) &&
+                        !/^share this image$/i.test(t) &&
+                        !/^more actions$/i.test(t) &&
+                        !seen.has(t)) {
+                        seen.add(t);
                         parts.push(t);
                     }
                 }
